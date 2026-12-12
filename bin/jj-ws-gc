@@ -46,12 +46,34 @@ merged_heads() {
     echo "$heads"
 }
 
+# Commit subjects of the merged PRs that trunk squash commits "<subject> (#N)"
+# name, for any subject in trunk..<ws>@. A squash keeps only the PR title, so
+# the PR's other commits (fixups, the docs bot) are matched through its list.
+merged_pr_subjects() {
+    local ws="$1" s esc
+    [ -n "$gh_repo" ] || return 0
+    while IFS= read -r s; do
+        [ -n "$s" ] || continue
+        esc=$(printf '%s' "$s" | sed 's/[\\"]/\\&/g')
+        jj log -r "::trunk() & subject(substring:\"$esc (#\")" --no-graph \
+            -T 'description.first_line() ++ "\n"' 2>/dev/null \
+            | S="$s" awk '{ s = ENVIRON["S"] " (#"; n = length(s) }
+                substr($0, 1, n) == s && substr($0, n + 1) ~ /^[0-9]+\)$/ { print substr($0, n + 1, length($0) - n - 1) }'
+    done < <(jj log -r "trunk()..$ws@" --no-graph -T 'description.first_line() ++ "\n"' 2>/dev/null) \
+        | sort -un | while IFS= read -r pr; do
+            gh pr view "$pr" --repo "$gh_repo" --json state,baseRefName,commits \
+                --jq "select(.state == \"MERGED\" and .baseRefName == \"$base_branch\") | .commits[].messageHeadline" \
+                2>/dev/null || true
+        done
+}
+
 # A commit counts as merged when it's on trunk, a trunk commit has its
-# subject (as is, or GitHub's squash message "<subject> (#N)"),
-# or it's at or below the head of a merged PR.
+# subject (as is, or GitHub's squash message "<subject> (#N)"), it's a commit
+# of a PR squashed that way, or it's at or below the head of a merged PR.
 unmerged_count() {
-    local ws="$1" n=0 c s esc heads
+    local ws="$1" n=0 c s esc heads pr_subjects
     heads=$(merged_heads "$ws")
+    pr_subjects=$(merged_pr_subjects "$ws")
     while IFS=$'\t' read -r c s; do
         [ -n "$c" ] || continue
         if [ -n "$(jj log -r "$c & ::($heads)" --no-graph -T '"y"' 2>/dev/null)" ]; then
@@ -59,6 +81,9 @@ unmerged_count() {
         fi
         if [ -z "$s" ]; then
             n=$((n + 1))
+            continue
+        fi
+        if [ -n "$pr_subjects" ] && printf '%s\n' "$pr_subjects" | grep -Fxq -- "$s"; then
             continue
         fi
         esc=$(printf '%s' "$s" | sed 's/[\\"]/\\&/g')
@@ -71,11 +96,20 @@ unmerged_count() {
     echo "$n"
 }
 
-# Files changed on disk since jj last snapshotted this workspace.
+# Files changed on disk since jj last snapshotted this workspace, minus the
+# gitignored ones (.envrc, tool caches): jj never tracks those. Without a git
+# dir, or if git check-ignore fails, every changed file counts.
 unsnapshotted() {
-    local root="$1" ts="$1/.jj/working_copy/tree_state"
+    local root="$1" ts="$1/.jj/working_copy/tree_state" gd changed rc=0
     [ -f "$ts" ] || { echo 1; return; }
-    if [ -n "$(find "$root" -path "$root/.jj" -prune -o -type f -newer "$ts" -print -quit 2>/dev/null)" ]; then
+    changed=$(cd "$root" && find . -path ./.jj -prune -o -type f -newer "$ts" -print 2>/dev/null | sed 's#^\./##')
+    [ -n "$changed" ] || { echo 0; return; }
+    gd=$(git rev-parse --absolute-git-dir 2>/dev/null) || { echo 1; return; }
+    # -n -v marks paths no pattern matched with "::"; exit 1 = none ignored.
+    changed=$(printf '%s\n' "$changed" \
+        | git --git-dir="$gd" --work-tree="$root" check-ignore --stdin -n -v 2>/dev/null \
+        | awk -F '\t' '$1 == "::" { print $2 }') || rc=$?
+    if [ "$rc" -gt 1 ] || [ -n "$changed" ]; then
         echo 1
     else
         echo 0
