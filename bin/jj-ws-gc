@@ -46,17 +46,53 @@ merged_heads() {
     echo "$heads"
 }
 
+# Commits in trunk..<ws>@ that went in with a squash-merged PR. A trunk
+# commit "<subject> (#N)" anchors PR #N on the local commit with that subject;
+# the linear chain around the anchor counts as merged while its subjects are
+# among PR #N's commit headlines, each headline used once. A squash keeps only
+# the PR title, so this is how fixups and docs-bot commits are recognised.
+merged_by_pr() {
+    local ws="$1" c s esc pr range
+    [ -n "$gh_repo" ] || return 0
+    range=$(jj log -r "trunk()..$ws@" --reversed --no-graph \
+        -T 'commit_id ++ "\t" ++ parents.map(|p| p.commit_id()).join(" ") ++ "\t" ++ description.first_line() ++ "\n"' 2>/dev/null) || return 0
+    while IFS=$'\t' read -r c _ s; do
+        [ -n "$s" ] || continue
+        esc=$(printf '%s' "$s" | sed 's/[\\"]/\\&/g')
+        while IFS= read -r pr; do
+            [ -n "$pr" ] || continue
+            gh pr view "$pr" --repo "$gh_repo" --json state,baseRefName,commits \
+                --jq "select(.state == \"MERGED\" and .baseRefName == \"$base_branch\") | .commits[].messageHeadline" \
+                2>/dev/null \
+                | A="$c" awk -F '\t' '
+                    NR == FNR { h[$0]++; next }
+                    { n++; id[n] = $1; par[n] = $2; sub_[n] = $3; if ($1 == ENVIRON["A"]) a = n }
+                    END {
+                        if (!a || !h[sub_[a]]) exit
+                        h[sub_[a]]--; print id[a]
+                        for (j = a + 1; j <= n && par[j] == id[j - 1] && h[sub_[j]] > 0; j++) { h[sub_[j]]--; print id[j] }
+                        for (k = a - 1; k >= 1 && par[k + 1] == id[k] && h[sub_[k]] > 0; k--) { h[sub_[k]]--; print id[k] }
+                    }' - <(printf '%s\n' "$range") || true
+        done < <(jj log -r "::trunk() & subject(substring:\"$esc (#\")" --no-graph \
+            -T 'description.first_line() ++ "\n"' 2>/dev/null \
+            | S="$s" awk '{ s = ENVIRON["S"] " (#"; n = length(s) }
+                substr($0, 1, n) == s && substr($0, n + 1) ~ /^[0-9]+\)$/ { print substr($0, n + 1, length($0) - n - 1) }')
+    done <<<"$range"
+}
+
 # A commit counts as merged when it's on trunk, a trunk commit has its
-# subject (as is, or GitHub's squash message "<subject> (#N)"),
-# or it's at or below the head of a merged PR.
+# subject (as is, or GitHub's squash message "<subject> (#N)"), merged_by_pr
+# finds it, or it's at or below the head of a merged PR.
 unmerged_count() {
-    local ws="$1" n=0 c s esc heads
+    local ws="$1" n=0 c s esc heads by_pr
     heads=$(merged_heads "$ws")
+    by_pr=$'\n'$(merged_by_pr "$ws")$'\n'
     while IFS=$'\t' read -r c s; do
         [ -n "$c" ] || continue
         if [ -n "$(jj log -r "$c & ::($heads)" --no-graph -T '"y"' 2>/dev/null)" ]; then
             continue
         fi
+        [[ "$by_pr" == *$'\n'"$c"$'\n'* ]] && continue
         if [ -z "$s" ]; then
             n=$((n + 1))
             continue
@@ -71,15 +107,30 @@ unmerged_count() {
     echo "$n"
 }
 
-# Files changed on disk since jj last snapshotted this workspace.
+# Files changed on disk since jj last snapshotted workspace <ws> at <root>.
+# Gitignored files (.envrc, tool caches) don't count unless <ws>@ tracks them
+# or a "!pattern" re-includes them. Any doubt (no git dir, git or jj failing,
+# a record count mismatch) counts as a change.
 unsnapshotted() {
-    local root="$1" ts="$1/.jj/working_copy/tree_state"
+    local root="$1" ws="$2" ts="$1/.jj/working_copy/tree_state" gd tracked total seen=0 src pat path
     [ -f "$ts" ] || { echo 1; return; }
-    if [ -n "$(find "$root" -path "$root/.jj" -prune -o -type f -newer "$ts" -print -quit 2>/dev/null)" ]; then
-        echo 1
-    else
-        echo 0
-    fi
+    total=$(cd "$root" && find . -path ./.jj -prune -o -type f -newer "$ts" -print0 2>/dev/null | tr -dc '\0' | wc -c)
+    total=$((total))
+    [ "$total" -eq 0 ] && { echo 0; return; }
+    gd=$(git rev-parse --absolute-git-dir 2>/dev/null) || { echo 1; return; }
+    tracked=$'\n'$(jj file list -r "$ws@" 2>/dev/null)$'\n' || { echo 1; return; }
+    # -z -n -v: four NUL fields per path; an empty source means no pattern matched.
+    while IFS= read -r -d '' src && IFS= read -r -d '' _ && IFS= read -r -d '' pat \
+        && IFS= read -r -d '' path; do
+        seen=$((seen + 1))
+        path="${path#./}"
+        if [ -z "$src" ] || [ "${pat:0:1}" = "!" ] || [[ "$tracked" == *$'\n'"$path"$'\n'* ]]; then
+            echo 1
+            return
+        fi
+    done < <(cd "$root" && find . -path ./.jj -prune -o -type f -newer "$ts" -print0 2>/dev/null \
+        | git --git-dir="$gd" --work-tree="$root" check-ignore --no-index --stdin -z -n -v 2>/dev/null)
+    if [ "$seen" -ne "$total" ]; then echo 1; else echo 0; fi
 }
 
 lines=$(jj workspace list -T 'name ++ "\t" ++ root ++ "\n"' 2>/dev/null | grep -v '^default	' || true)
@@ -100,7 +151,7 @@ while IFS=$'\t' read -r wname wroot; do
         old=$(find "$wroot" -maxdepth 0 -mmin "+$((hours * 60))" 2>/dev/null)
         at=$(jj log -r "$wname@" --no-graph -T 'if(empty && description == "", "clean", "work")' 2>/dev/null || echo work)
         if [ -n "$old" ] && [ "$at" = "clean" ] \
-            && [ "$(unsnapshotted "$wroot")" = "0" ] \
+            && [ "$(unsnapshotted "$wroot" "$wname")" = "0" ] \
             && [ "$(unmerged_count "$wname")" = "0" ]; then
             reap=1
         fi
