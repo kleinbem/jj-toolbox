@@ -54,6 +54,154 @@ jj_trunk_branch() {
     done
 }
 
+# Normalized lowercase owner/repo identifiers from this repo's GitHub remotes.
+jj_github_remotes() {
+    jj git remote list 2>/dev/null \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed -nE 's#^[^[:space:]]+[[:space:]]+((https?|ssh)://)?([^/@[:space:]]+@)?(ssh\.)?github\.com(:[0-9]+)?[:/]+([^/[:space:]]+/[^/[:space:]]+)/?$#\6#p' \
+        | sed 's/\.git$//' || true
+}
+
+# Scans \x1e-separated messages on stdin for GitHub closing keywords (fix,
+# fixes, closes, resolves, ...) right before an external owner/repo#N reference,
+# issue/PR URL, or Markdown link — including multiline wraps, phrases like
+# "Upstream fix: owner/repo#N", and comma/`and` chains — without matching
+# non-closing prose like "fixes pending: owner/repo#N". Prints "<target>\t<snippet>"
+# per external match.
+jj_scan_external_closes() {
+    local remotes="${1:-}"
+    REMOTES="$remotes" awk '
+        BEGIN {
+            RS = "\036"
+            n = split(ENVIRON["REMOTES"], arr, "\n")
+            for (i = 1; i <= n; i++) {
+                if (arr[i] != "") allowed[tolower(arr[i])] = 1
+            }
+        }
+        function clean_repo(r) {
+            if (tolower(substr(r, length(r) - 3)) == ".git") {
+                r = substr(r, 1, length(r) - 4)
+            }
+            return r
+        }
+        function parse_github_url(url,    parts, num) {
+            sub(/^[^\/]+:\/\/[^\/]+\//, "", url)
+            split(url, parts, "/")
+            num = parts[4]
+            sub(/[^0-9].*$/, "", num)
+            return clean_repo(parts[1] "/" parts[2]) "#" num
+        }
+        function match_ref(str,    low, full, repo, num) {
+            ref_len = 0
+            ref_target = ""
+            low = tolower(str)
+            if (match(low, /^\[[^]]+\]\(https?:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/(issues|pull)\/[0-9]+[^) ]*\)/)) {
+                ref_len = RLENGTH
+                full = substr(str, 1, RLENGTH)
+                sub(/^\[[^]]+\]\(/, "", full)
+                sub(/\)$/, "", full)
+                ref_target = parse_github_url(full)
+                return 1
+            }
+            if (match(low, /^https?:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/(issues|pull)\/[0-9]+([\/?#][^ ,)]*)?/)) {
+                ref_len = RLENGTH
+                full = substr(str, 1, RLENGTH)
+                ref_target = parse_github_url(full)
+                return 1
+            }
+            if (match(str, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9]+/)) {
+                if (RLENGTH < length(str) && substr(str, RLENGTH + 1, 1) ~ /[A-Za-z0-9_]/) return 0
+                ref_len = RLENGTH
+                full = substr(str, 1, RLENGTH)
+                repo = full
+                sub(/#[0-9]+$/, "", repo)
+                num = full
+                sub(/^.*#/, "", num)
+                ref_target = clean_repo(repo) "#" num
+                return 1
+            }
+            if (match(low, /^(#[0-9]+|gh-[0-9]+)/)) {
+                if (RLENGTH < length(str) && substr(str, RLENGTH + 1, 1) ~ /[A-Za-z0-9_]/) return 0
+                ref_len = RLENGTH
+                ref_target = ""
+                return 1
+            }
+            return 0
+        }
+        {
+            text = $0
+            gsub(/[[:space:]]+/, " ", text)
+            sub(/^ /, "", text)
+            sub(/ $/, "", text)
+            if (text == "") next
+
+            s = text
+            while (match(tolower(s), /(^|[^a-z0-9_-])(close[sd]?|fix(e[sd])?|resolve[sd]?)( ?: ?| |:)/)) {
+                lead = (substr(s, RSTART, 1) ~ /[A-Za-z]/) ? 0 : 1
+                kw_pos = RSTART + lead
+                after_kw = RSTART + RLENGTH
+                tail = substr(s, after_kw)
+                if (!match_ref(tail)) {
+                    step = after_kw - 1
+                    if (substr(s, step, 1) != " ") step = after_kw
+                    s = substr(s, step)
+                    continue
+                }
+                consumed = ref_len
+                delete targets
+                tcount = 0
+                if (ref_target != "") targets[++tcount] = ref_target
+                rest = substr(tail, ref_len + 1)
+                while (match(tolower(rest), /^( ?, ?(and )?| and )/)) {
+                    sep_len = RLENGTH
+                    cand = substr(rest, sep_len + 1)
+                    if (!match_ref(cand)) break
+                    consumed += sep_len + ref_len
+                    if (ref_target != "") targets[++tcount] = ref_target
+                    rest = substr(cand, ref_len + 1)
+                }
+                snippet = substr(s, kw_pos, (after_kw - kw_pos) + consumed)
+                for (i = 1; i <= tcount; i++) {
+                    repo_only = targets[i]
+                    sub(/#[0-9]+$/, "", repo_only)
+                    if (!(tolower(repo_only) in allowed)) {
+                        printf "%s\t%s\n", targets[i], snippet
+                    }
+                }
+                s = substr(s, after_kw + consumed)
+            }
+        }
+    '
+}
+
+jj_report_external_close() {
+    local action="$1" hits="$2"
+    [ -z "$hits" ] && return 0
+    local target snippet
+    IFS=$'\t' read -r target snippet <<<"$hits"
+    echo "❌ Refusing to $action: message contains an issue-closing keyword before an external repository reference:" >&2
+    echo "   $snippet" >&2
+    echo "   GitHub automatically closes $target when this text reaches the default branch!" >&2
+    echo "   Use 'upstream: $target' or 'tracking: $target' instead (never 'fix:' or 'Upstream fix:')." >&2
+    echo "   (Set JJ_ALLOW_EXTERNAL_CLOSE=1 to bypass if intentional.)" >&2
+    return 1
+}
+
+# Rejects a single commit message (`jj-save`) if it places a closing keyword
+# before an external repository issue or PR reference.
+jj_check_message_no_accidental_close() {
+    [ "${JJ_ALLOW_EXTERNAL_CLOSE:-0}" = "1" ] && return 0
+    local msg="${1:-}"
+    [ -z "$msg" ] && return 0
+    local hits remotes
+    remotes=$(jj_github_remotes)
+    if ! hits=$(printf '%s\036' "$msg" | jj_scan_external_closes "$remotes"); then
+        echo "❌ External-close scanner failed; refusing to commit." >&2
+        return 1
+    fi
+    jj_report_external_close "commit" "$hits"
+}
+
 # Fails when an unpushed commit puts a closing keyword (fix, closes, resolved, ...)
 # before an issue or PR of a repo that isn't one of our remotes (owner/repo#N or a URL):
 # GitHub closes it once the commit lands on the default branch. JJ_ALLOW_EXTERNAL_CLOSE=1 skips.
@@ -62,42 +210,17 @@ jj_check_no_accidental_close() {
 
     local revset='mutable() & ~::remote_bookmarks() & ~description(exact:"")'
     local commits
-    if ! commits=$(jj log -r "$revset" --no-graph -T 'change_id.shortest() ++ " " ++ description ++ "\n"'); then
+    if ! commits=$(jj log --no-pager -r "$revset" --no-graph -T 'description ++ "\x1e"'); then
         echo "⚠️  Could not list unpushed commits; skipping external-close check." >&2
         return 0
     fi
     [ -z "$commits" ] && return 0
 
-    local pattern='(^|[[:space:]\("'\''`])(fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved)(:|[[:space:]]+)[^[:space:]]*[[:space:]]*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+|https://github\.com/[^/]+/[^/]+/(issues|pull)/[0-9]+)'
-    local match
-    match=$(printf '%s\n' "$commits" | grep -ioE "$pattern" || true)
-    [ -z "$match" ] && return 0
-
-    local remotes
-    remotes=$(jj git remote list 2>/dev/null \
-        | sed -nE 's#^[^[:space:]]+[[:space:]]+((https?|ssh)://)?([^/@[:space:]]+@)?github\.com[:/]+([^/[:space:]]+/[^/[:space:]]+)/?$#\4#p' \
-        | sed 's/\.git$//' | tr '[:upper:]' '[:lower:]' || true)
-
-    local line
-    while IFS= read -r line; do
-        [ -z "$line" ] && continue
-        local target=""
-        if [[ "$line" =~ ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#[0-9]+ ]]; then
-            target="${BASH_REMATCH[1]}"
-        elif [[ "$line" =~ https://github\.com/([^/]+/[^/]+)/(issues|pull)/[0-9]+ ]]; then
-            target="${BASH_REMATCH[1]}"
-        fi
-        target=$(echo "$target" | tr '[:upper:]' '[:lower:]')
-
-        if [ -n "$target" ] && ! echo "$remotes" | grep -qx "$target"; then
-            echo "❌ Refusing to push: commit contains an issue-closing keyword before an external repository reference:" >&2
-            echo "   $line" >&2
-            echo "   GitHub will automatically close $target when this commit reaches the default branch!" >&2
-            echo "   Change 'fix:'/'closes' to 'upstream:' (e.g. 'upstream: $target#...') before pushing." >&2
-            echo "   (Set JJ_ALLOW_EXTERNAL_CLOSE=1 to bypass if intentional.)" >&2
-            return 1
-        fi
-    done <<< "$match"
-
-    return 0
+    local hits remotes
+    remotes=$(jj_github_remotes)
+    if ! hits=$(printf '%s' "$commits" | jj_scan_external_closes "$remotes"); then
+        echo "❌ External-close scanner failed; refusing to push." >&2
+        return 1
+    fi
+    jj_report_external_close "push" "$hits"
 }
