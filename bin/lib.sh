@@ -57,8 +57,9 @@ jj_trunk_branch() {
 # Normalized lowercase owner/repo identifiers from this repo's GitHub remotes.
 jj_github_remotes() {
     jj git remote list 2>/dev/null \
-        | sed -nE 's#^[^[:space:]]+[[:space:]]+((https?|ssh)://)?([^/@[:space:]]+@)?github\.com[:/]+([^/[:space:]]+/[^/[:space:]]+)/?$#\4#p' \
-        | sed 's/\.git$//' | tr '[:upper:]' '[:lower:]' || true
+        | tr '[:upper:]' '[:lower:]' \
+        | sed -nE 's#^[^[:space:]]+[[:space:]]+((https?|ssh)://)?([^/@[:space:]]+@)?(ssh\.)?github\.com(:[0-9]+)?[:/]+([^/[:space:]]+/[^/[:space:]]+)/?$#\6#p' \
+        | sed 's/\.git$//' || true
 }
 
 # Scans \x1e-separated messages on stdin for GitHub closing keywords (fix,
@@ -78,34 +79,34 @@ jj_scan_external_closes() {
             }
         }
         function clean_repo(r) {
-            sub(/\.git$/, "", r)
+            if (tolower(substr(r, length(r) - 3)) == ".git") {
+                r = substr(r, 1, length(r) - 4)
+            }
             return r
         }
-        function match_ref(str,    repo, num, full) {
+        function parse_github_url(url,    parts, num) {
+            sub(/^[^\/]+:\/\/[^\/]+\//, "", url)
+            split(url, parts, "/")
+            num = parts[4]
+            sub(/[^0-9].*$/, "", num)
+            return clean_repo(parts[1] "/" parts[2]) "#" num
+        }
+        function match_ref(str,    low, full, repo, num) {
             ref_len = 0
             ref_target = ""
-            if (match(str, /^\[[^]]+\]\(https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(issues|pull)\/[0-9]+[^) ]*\)/)) {
+            low = tolower(str)
+            if (match(low, /^\[[^]]+\]\(https?:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/(issues|pull)\/[0-9]+[^) ]*\)/)) {
                 ref_len = RLENGTH
                 full = substr(str, 1, RLENGTH)
-                sub(/^.*github\.com\//, "", full)
-                repo = full
-                sub(/\/(issues|pull)\/.*$/, "", repo)
-                num = full
-                sub(/^[^\/]+\/[^\/]+\/(issues|pull)\//, "", num)
-                sub(/[^0-9].*$/, "", num)
-                ref_target = clean_repo(repo) "#" num
+                sub(/^\[[^]]+\]\(/, "", full)
+                sub(/\)$/, "", full)
+                ref_target = parse_github_url(full)
                 return 1
             }
-            if (match(str, /^https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(issues|pull)\/[0-9]+([\/?#][^ ,)]*)?/)) {
+            if (match(low, /^https?:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/(issues|pull)\/[0-9]+([\/?#][^ ,)]*)?/)) {
                 ref_len = RLENGTH
                 full = substr(str, 1, RLENGTH)
-                sub(/^https?:\/\/github\.com\//, "", full)
-                repo = full
-                sub(/\/(issues|pull)\/.*$/, "", repo)
-                num = full
-                sub(/^[^\/]+\/[^\/]+\/(issues|pull)\//, "", num)
-                sub(/[^0-9].*$/, "", num)
-                ref_target = clean_repo(repo) "#" num
+                ref_target = parse_github_url(full)
                 return 1
             }
             if (match(str, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9]+/)) {
@@ -119,7 +120,7 @@ jj_scan_external_closes() {
                 ref_target = clean_repo(repo) "#" num
                 return 1
             }
-            if (match(str, /^(#[0-9]+|[Gg][Hh]-[0-9]+)/)) {
+            if (match(low, /^(#[0-9]+|gh-[0-9]+)/)) {
                 if (RLENGTH < length(str) && substr(str, RLENGTH + 1, 1) ~ /[A-Za-z0-9_]/) return 0
                 ref_len = RLENGTH
                 ref_target = ""
@@ -151,7 +152,7 @@ jj_scan_external_closes() {
                 tcount = 0
                 if (ref_target != "") targets[++tcount] = ref_target
                 rest = substr(tail, ref_len + 1)
-                while (match(rest, /^( ?, ?(and )?| and )/)) {
+                while (match(tolower(rest), /^( ?, ?(and )?| and )/)) {
                     sep_len = RLENGTH
                     cand = substr(rest, sep_len + 1)
                     if (!match_ref(cand)) break
@@ -192,8 +193,12 @@ jj_check_message_no_accidental_close() {
     [ "${JJ_ALLOW_EXTERNAL_CLOSE:-0}" = "1" ] && return 0
     local msg="${1:-}"
     [ -z "$msg" ] && return 0
-    local hits
-    hits=$(printf '%s\036' "$msg" | jj_scan_external_closes "$(jj_github_remotes)")
+    local hits remotes
+    remotes=$(jj_github_remotes)
+    if ! hits=$(printf '%s\036' "$msg" | jj_scan_external_closes "$remotes"); then
+        echo "❌ External-close scanner failed; refusing to commit." >&2
+        return 1
+    fi
     jj_report_external_close "commit" "$hits"
 }
 
@@ -211,7 +216,11 @@ jj_check_no_accidental_close() {
     fi
     [ -z "$commits" ] && return 0
 
-    local hits
-    hits=$(printf '%s' "$commits" | jj_scan_external_closes "$(jj_github_remotes)")
+    local hits remotes
+    remotes=$(jj_github_remotes)
+    if ! hits=$(printf '%s' "$commits" | jj_scan_external_closes "$remotes"); then
+        echo "❌ External-close scanner failed; refusing to push." >&2
+        return 1
+    fi
     jj_report_external_close "push" "$hits"
 }
