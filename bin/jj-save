@@ -12,6 +12,8 @@ if [ "${1:-}" = "--author" ]; then
 fi
 msg="${1:?usage: jj-save [--author \"Name <email>\"] <message>}"
 
+jj_check_message_no_accidental_close "$msg" || exit 1
+
 if [ -n "$author" ]; then
     jj commit -m "$msg" --author "$author"
 else

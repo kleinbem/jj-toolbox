@@ -11,8 +11,8 @@ Put `bin/` on `PATH` to use these directly.
 
 | Script | What it does |
 |---|---|
-| `jj-save [--author "Name <email>"] <message>` | Describe the working-copy commit, advance the nearest bookmark to it, start a new one |
-| `jj-push [args...]` | `jj git push`, with a credential-helper override (avoids hanging on an oauth device-flow helper) and one fetch+rebase+retry on a diverged remote |
+| `jj-save [--author "Name <email>"] <message>` | Describe the working-copy commit, advance the nearest bookmark to it, start a new one (refuses external GitHub closing keywords unless `JJ_ALLOW_EXTERNAL_CLOSE=1`) |
+| `jj-push [args...]` | `jj git push`, with an external closing-keyword guard, credential-helper override (avoids hanging on an oauth device-flow helper) and one fetch+rebase+retry on a diverged remote |
 | `jj-pull` | Fetch from origin, rebase onto `trunk()` (same credential-helper override as `jj-push`), then run `jj-abandon-merged` |
 | `jj-abandon-merged [--dry-run] [--tsv]` | Abandon local copies of changes already on trunk — only when provable: every touched file identical on trunk, an identical patch on trunk (`git cherry`), or a local bookmark whose merged PR head is exactly that commit (that commit's mutable ancestors outside trunk go with it, and the bookmark is forgotten). Skips conflicts, any workspace's `@`, and anything unproven |
 | `jj-sign-unsigned` | Re-sign every unsigned commit ahead of origin via `git rebase --exec ...--amend -S`. The one script here that rewrites history and drives a hardware signing key — advances trunk with `jj_advance_pushable` first, handles a detached git HEAD, and stashes/restores under a session-unique marker around the rebase |
