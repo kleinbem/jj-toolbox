@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# jj-ws-gc [--hours N] [--dry-run]: forget and delete workspaces whose
+# jj-ws-gc [--hours N] [--name WS] [--dry-run]: forget and delete workspaces whose
 # directory is gone, or that are older than N hours (default 4) and hold no
 # work: @ empty and undescribed, every commit between trunk and @ already
 # merged (ancestor, squash subject match, or at/below a merged PR's exact
 # head; empty undescribed commits are skipped), and no file edited since
 # jj's last snapshot. Stale workspaces are judged from here via "<name>@"
-# plus that on-disk check.
+# plus that on-disk check. --name WS looks at that one workspace only.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 hours=4
 dry=0
+only=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --hours) hours="${2:?}"; shift 2 ;;
+        --name) only="${2:?}"; shift 2 ;;
         --dry-run) dry=1; shift ;;
         *) echo "jj-ws-gc: unknown argument: $1" >&2; exit 1 ;;
     esac
@@ -134,6 +136,9 @@ unsnapshotted() {
 }
 
 lines=$(jj workspace list -T 'name ++ "\t" ++ root ++ "\n"' 2>/dev/null | grep -v '^default	' || true)
+if [ -n "$only" ]; then
+    lines=$(printf '%s\n' "$lines" | awk -F '\t' -v n="$only" '$1 == n' || true)
+fi
 
 reaped=0
 kept=0
