@@ -17,7 +17,8 @@ flowchart LR
 |---|---|---|
 | `bin/lib.sh` | Sourced shared helpers (no shebang, not executable): trunk detection, `jj_advance_pushable`, safe remote push helpers. | `bin/lib.sh` |
 | `bin/jj-*` | Standalone, cwd-scoped executables (`jj-ahead`, `jj-pull`, `jj-push`, `jj-save`, `jj-ws-new`, `jj-ws-list`, `jj-ws-gc`, `jj-sweep-merged`, `jj-abandon-merged`, `jj-check-signatures`, `jj-sign-unsigned`). | `bin/jj-push`, `bin/jj-ws-new`, `bin/jj-ws-gc` |
-| `.github/workflows/` | `ci.yaml` (ShellCheck + smoke checks) and `fleet-lint.yaml` (`kleinbem/actions` lint gate). | `.github/workflows/ci.yaml`, `.github/workflows/fleet-lint.yaml` |
+| `tests/` | Hermetic bash unit tests for `bin/lib.sh` (`tests/test-lib.sh`) and scratch-repo `jj` integration tests (`tests/test-jj-scripts.sh`). | `tests/test-lib.sh`, `tests/test-jj-scripts.sh` |
+| `.github/workflows/` | `ci.yaml` (ShellCheck + bash tests) and `fleet-lint.yaml` (`kleinbem/actions` lint gate). | `.github/workflows/ci.yaml`, `.github/workflows/fleet-lint.yaml` |
 
 ## Invariants
 

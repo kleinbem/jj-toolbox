@@ -18,9 +18,14 @@ jobs:
           persist-credentials: false
       - name: Syntax check (bash -n)
         run: |
-          for script in bin/*; do
+          for script in bin/* tests/*.sh; do
             bash -n "$script"
           done
       - name: ShellCheck
         run: |
-          shellcheck -x -P bin -s bash bin/*
+          shellcheck -x -P bin -s bash bin/* tests/*.sh
+      - name: Tests
+        run: |
+          for t in tests/test-*.sh; do
+            bash "$t"
+          done
